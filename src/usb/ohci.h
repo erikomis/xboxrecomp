@@ -52,4 +52,8 @@ int  xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va);
 /* Report counts at exit, so a run says whether the driver ever looked. */
 void xbox_OhciReport(void);
 
+/* Print the controller's transfer state (registers, done queue, endpoints and
+ * their queued descriptors), tagged with `why`. For a transfer found overdue. */
+void xbox_OhciDebugDump(const char *why);
+
 #endif /* XBOX_OHCI_H */

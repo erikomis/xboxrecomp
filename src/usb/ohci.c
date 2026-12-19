@@ -202,6 +202,28 @@ static uint32_t *reg_of(OhciController *hc, uint32_t off)
 
 /* ---- register semantics ------------------------------------------------ */
 
+/* The interrupt and command registers are written from two threads: the
+ * title's (its driver's register writes arrive through the MMIO trap, on
+ * whichever guest thread or DPC made them) and the controller thread below.
+ * Plain "reg |= bit" / "reg &= ~bits" on both sides loses updates: the
+ * driver acknowledging StartOfFrame (HcInterruptStatus &= ~SF, which its
+ * endpoint-abort path does every time a transfer is cancelled) could write
+ * back a value read just before the controller set WritebackDoneHead. WDH
+ * was gone while HccaDoneHead held a done queue; the next pass saw "no
+ * acknowledgement owed", built a new queue and wrote it over the first, and
+ * the transfers on the first never completed. In The Punisher that was a
+ * rumble SET_REPORT: XInputSetState's status stayed ERROR_IO_PENDING and the
+ * title waited on it for ever (a freeze on pausing). So: atomic bit ops. */
+static uint32_t reg_or(uint32_t *r, uint32_t bits)
+{
+    return __atomic_fetch_or(r, bits, __ATOMIC_SEQ_CST);
+}
+
+static uint32_t reg_andnot(uint32_t *r, uint32_t bits)
+{
+    return __atomic_fetch_and(r, ~bits, __ATOMIC_SEQ_CST);
+}
+
 static uint64_t ohci_read(void *dev, uint32_t off, int size)
 {
     OhciController *hc = (OhciController *)dev;
@@ -265,9 +287,9 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
          * a driver polls for exactly that. Leaving it set is a hang, and it
          * is the first thing a driver does, so it would be the only thing
          * anyone ever saw of this file. */
-        *r |= v;
+        reg_or(r, v);
         if (*r & CS_HCR) {
-            *r &= ~CS_HCR;
+            reg_andnot(r, CS_HCR);
             hc->reg[HcControl / 4] &= ~0xC0u;    /* back to UsbReset state  */
             hc->reg[HcInterruptStatus / 4] = 0;
             hc->reg[HcInterruptEnable / 4] = 0;
@@ -290,16 +312,19 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
                 wr32(hcca + HCCA_DONE_HEAD, 0);
             hc->reg[HcDoneHead / 4] = 0;
         }
-        *r &= ~v;                       /* write 1 to clear                 */
+        /* The head is zeroed above while WDH is still set -- the controller
+         * thread publishes only once it reads WDH clear -- and only then is
+         * the bit dropped. */
+        reg_andnot(r, v);               /* write 1 to clear                 */
         hc->ack_seq++;
         return;
 
     case HcInterruptEnable:
-        hc->reg[HcInterruptEnable / 4] |= v;
+        reg_or(&hc->reg[HcInterruptEnable / 4], v);
         return;
 
     case HcInterruptDisable:
-        hc->reg[HcInterruptEnable / 4] &= ~v;
+        reg_andnot(&hc->reg[HcInterruptEnable / 4], v);
         return;
 
     case HcFmNumber:
@@ -361,7 +386,7 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
             if (*ps & PORT_CCS)
                 *ps |= PORT_PES;
             *ps |= PORT_PRSC;
-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+            reg_or(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
         }
         return;
     }
@@ -780,10 +805,30 @@ static void ohci_publish_done(OhciController *hc, uint32_t done_head)
 {
     uint32_t hcca = hc->reg[HcHCCA / 4];
 
+    /* A queue published earlier and not yet acknowledged (HcDoneHead is
+     * zeroed by the acknowledgement) must never be written over: put it
+     * behind the new one instead. With the register updates atomic this
+     * should not happen; if it does, nothing is lost and it says so. */
+    {
+        uint32_t old = hc->reg[HcDoneHead / 4], t = done_head;
+        int guard = 0;
+        if (old && old != done_head) {
+            static unsigned said;
+            while ((rd32(t + 8) & ED_PTR_MASK) && ++guard < 256)
+                t = rd32(t + 8) & ED_PTR_MASK;
+            if (t != old && guard < 256)
+                wr32(t + 8, old);
+            if (said++ < 8) {
+                fprintf(stderr, "  [OHCI%d] done queue %08X was still unacknowledged; "
+                                "kept behind %08X\n", hc->index, old, done_head);
+                fflush(stderr);
+            }
+        }
+    }
     if (hcca)
         wr32(hcca + HCCA_DONE_HEAD, done_head);
     hc->reg[HcDoneHead / 4] = done_head;
-    hc->reg[HcInterruptStatus / 4] |= INTR_WDH;
+    reg_or(&hc->reg[HcInterruptStatus / 4], INTR_WDH);
 }
 
 /* Both runners add to the caller's done queue rather than publishing their
@@ -983,7 +1028,7 @@ static void ohci_raise(OhciController *hc, uint32_t source)
     uint32_t enable = hc->reg[HcInterruptEnable / 4];
     int claimed;
 
-    hc->reg[HcInterruptStatus / 4] |= source;
+    reg_or(&hc->reg[HcInterruptStatus / 4], source);
 
     if (!(enable & INTR_MIE) || !(enable & source))
         return;
@@ -1131,7 +1176,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             unsigned port = pspec ? (unsigned)atoi(pspec) : (s_ndp >= 4 ? 2u : 0u);
             if (port >= s_ndp) port = s_ndp - 1u;
             hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+            reg_or(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
             plugged = 1;
             s_plugged_pads = 1;
             first_port = port;
@@ -1149,7 +1194,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             if (++settle > 50) {                 /* ~1 s after the last */
                 unsigned port = (first_port + (unsigned)s_plugged_pads) % s_ndp;
                 hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
-                hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+                reg_or(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
                 fprintf(stderr, "  [OHCI0] pad %d arriving on port %u%c",
                         s_plugged_pads + 1, port + 1, 10);
                 fflush(stderr);
@@ -1181,7 +1226,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
              * controller zeroes, so a dword write is what hardware does. */
             if (hcca)
                 wr32(hcca + 0x80, hc->reg[HcFmNumber / 4]);
-            hc->reg[HcInterruptStatus / 4] |= INTR_SF;
+            reg_or(&hc->reg[HcInterruptStatus / 4], INTR_SF);
         }
 
         /* Be the bus master. ControlListEnable in HcControl says the driver
@@ -1223,13 +1268,13 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          && guest_ok(hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK, 16)) {
             if (ohci_walk_eds(hc, hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK,
                               &pass_done))
-                hc->reg[HcCommandStatus / 4] &= ~0x04u;   /* BLF consumed */
+                reg_andnot(&hc->reg[HcCommandStatus / 4], 0x04u);   /* BLF consumed */
         }
 
         if ((control & 0x10u)
          && guest_ok(hc->reg[HcControlHeadED / 4] & ED_PTR_MASK, 16)) {
             if (ohci_run_control_list(hc, &pass_done))
-                hc->reg[HcCommandStatus / 4] &= ~0x02u;   /* CLF consumed */
+                reg_andnot(&hc->reg[HcCommandStatus / 4], 0x02u);   /* CLF consumed */
         }
 
         /* One done queue per pass, covering all three lists.
@@ -1518,6 +1563,48 @@ int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
     (void)ctx; (void)xbox_va;
     return 0;
 #endif
+}
+
+/* The whole transfer state of the controller with a device on it, for a
+ * title (or a project's hook) that finds a transfer overdue: registers, the
+ * done queue, every control endpoint with the descriptors still queued on
+ * it, and the interrupt endpoints. Reads only. */
+void xbox_OhciDebugDump(const char *why)
+{
+    OhciController *hc = &s_hc[s_device_hc];
+    uint32_t hcca, ed;
+    int n, slot;
+
+    if (!s_enabled)
+        return;
+    hcca = hc->reg[HcHCCA / 4];
+    fprintf(stderr, "  [OHCI%d] dump (%s): ctl=%08X cmd=%08X ists=%08X ien=%08X "
+            "donehead=%08X hcca.done=%08X frame=%04X irql-depth=%d acks=%u\n",
+            hc->index, why ? why : "", hc->reg[HcControl / 4],
+            hc->reg[HcCommandStatus / 4], hc->reg[HcInterruptStatus / 4],
+            hc->reg[HcInterruptEnable / 4], hc->reg[HcDoneHead / 4],
+            hcca ? rd32(hcca + HCCA_DONE_HEAD) : 0, hc->reg[HcFmNumber / 4],
+            xbox_IrqlRaisedCount(), hc->ack_seq);
+    ed = hc->reg[HcControlHeadED / 4] & ED_PTR_MASK;
+    for (n = 0; ed && guest_ok(ed, 16) && n < 6; n++, ed = rd32(ed + 12) & ED_PTR_MASK) {
+        uint32_t td = rd32(ed + 8) & ED_PTR_MASK, tail = rd32(ed + 4) & ED_PTR_MASK;
+        int k;
+        fprintf(stderr, "  [OHCI%d]   control ED %08X info=%08X head=%08X tail=%08X\n",
+                hc->index, ed, rd32(ed), rd32(ed + 8), rd32(ed + 4));
+        for (k = 0; td && td != tail && guest_ok(td, 16) && k < 8;
+             k++, td = rd32(td + 8) & ED_PTR_MASK)
+            fprintf(stderr, "  [OHCI%d]     TD %08X info=%08X cbp=%08X next=%08X be=%08X\n",
+                    hc->index, td, rd32(td), rd32(td + 4), rd32(td + 8), rd32(td + 12));
+    }
+    for (slot = 0; hcca && slot < 32; slot += 8) {
+        ed = rd32(hcca + (uint32_t)slot * 4u) & ED_PTR_MASK;
+        for (n = 0; ed && guest_ok(ed, 16) && n < 6; n++, ed = rd32(ed + 12) & ED_PTR_MASK)
+            if (rd32(ed) & 0x7FFu)
+                fprintf(stderr, "  [OHCI%d]   periodic[%d] ED %08X info=%08X head=%08X "
+                        "tail=%08X\n", hc->index, slot, ed, rd32(ed), rd32(ed + 8),
+                        rd32(ed + 4));
+    }
+    fflush(stderr);
 }
 
 void xbox_OhciReport(void)
