@@ -1942,7 +1942,35 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
                                + g_memory_offset) = GetTickCount();
 
-        Sleep(0);  /* yield; the waiter is spinning on another core */
+        /* Yield while there is work; nap once there has been none for a
+         * while. Sleep(0) alone kept this thread on a core at 100% whenever
+         * the title submitted nothing -- on a phone, most of a big core
+         * spent on clock reads and sched_yield, and heat the GPU thread then
+         * pays for. "Work" is PUT moving or a flip being held; a kick after
+         * an idle stretch is seen within one nap. RECOMP_ACK_IDLE_US sets
+         * the nap (default 200 us), 0 keeps the old spin. */
+        {
+            static long nap_us = -1;
+            static uint32_t seen_put;
+            static uint64_t busy_ns;
+            uint64_t now_ns = xbox_HostNowNs();
+            uint32_t put_now = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
+
+            if (nap_us < 0) {
+                const char *e = getenv("RECOMP_ACK_IDLE_US");
+                nap_us = e ? atol(e) : 200;
+                if (nap_us < 0) nap_us = 0;
+                if (nap_us > 2000) nap_us = 2000;
+            }
+            if (put_now != seen_put || flip_held) {
+                seen_put = put_now;
+                busy_ns = now_ns;
+            }
+            if (nap_us && now_ns - busy_ns > 2000000u)   /* idle for 2 ms */
+                usleep((useconds_t)nap_us);
+            else
+                Sleep(0);  /* yield; the waiter is spinning on another core */
+        }
     }
     return 0;
 }
@@ -4428,7 +4456,15 @@ static uint8_t  g_contig_used[CONTIG_PAGES] = { CONTIG_RESERVED };
                                                /* 1 = page belongs to a block */
 static uint32_t g_contig_len[CONTIG_PAGES];    /* pages, at a block's first page */
 static uint32_t g_contig_pages_in_use;
-static uint32_t g_contig_high = CONTIG_PAGE;   /* high-water mark, bytes */
+/* High-water mark, bytes. On a cache line of its own: the GPU front end reads
+ * it for every address it resolves (millions a second, on the render
+ * thread), while the guest writes the allocator's lock and counters next to
+ * it on every allocation, query and free; sharing their line, each of those
+ * writes cost the render thread a cache miss. Written under contig_lock,
+ * read without it: a 32-bit store that only grows. */
+static struct { uint32_t v; uint8_t pad[60]; } g_contig_high_line
+    __attribute__((aligned(64))) = { CONTIG_PAGE, { 0 } };
+#define g_contig_high (g_contig_high_line.v)
 static uint32_t g_contig_first_free = 1;       /* no free page below this */
 static uint32_t g_contig_allocs, g_contig_frees;
 static uint32_t g_contig_peak_pages;
@@ -4700,7 +4736,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
  * Never decreases, so a freed-and-reused texture stays addressable. */
 uint32_t xbox_ContiguousAllocatedBytes(void)
 {
-    return g_contig_high;
+    return __atomic_load_n(&g_contig_high, __ATOMIC_RELAXED);
 }
 
 /* The in-use map, one byte per 4 KB page of the window: for a device model
