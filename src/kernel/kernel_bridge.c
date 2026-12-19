@@ -2031,6 +2031,60 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
     return h;
 }
 
+/* Host-side access to an event the title built itself, for a runtime that
+ * stands in for hardware which signals one: XDK D3D's GPU interrupt handler
+ * sets the device's busy event when the GPU traps its NO_OPERATION software
+ * method, and a host without that interrupt has to do it. The waiter count
+ * and last waited address let a host tell whether anyone is asleep on it. */
+static volatile LONG g_ke_guest_waiters;
+/* One slot per thread asleep on such an event, holding the event's address.
+ * (This was a single "last waited address" word: any other guest thread that
+ * then waited on an event of its own overwrote it, xbox_KeGuestEventWaited
+ * answered 0 for the first event although its waiter was still asleep, and a
+ * host watchdog relying on the answer never woke it.) */
+#define KE_GUEST_WAIT_SLOTS 16
+static volatile LONG g_ke_guest_wait_slot[KE_GUEST_WAIT_SLOTS];
+
+static int ke_guest_wait_enter(uint32_t va)
+{
+    int i;
+    InterlockedIncrement(&g_ke_guest_waiters);
+    for (i = 0; i < KE_GUEST_WAIT_SLOTS; i++)
+        if (InterlockedCompareExchange(&g_ke_guest_wait_slot[i], (LONG)va, 0) == 0)
+            return i;
+    return -1;                                  /* full: this waiter is not listed */
+}
+
+static void ke_guest_wait_leave(int slot)
+{
+    if (slot >= 0)
+        InterlockedExchange(&g_ke_guest_wait_slot[slot], 0);
+    InterlockedDecrement(&g_ke_guest_waiters);
+}
+
+int xbox_KeSetGuestEvent(uint32_t guest_va)
+{
+    int type;
+    HANDLE ge = ke_guest_event(guest_va, &type);
+
+    if (!ge)
+        return 0;
+    BRIDGE_MEM32(guest_va + 4) = 1;
+    SetEvent(ge);
+    return 1;
+}
+
+int xbox_KeGuestEventWaited(uint32_t guest_va)
+{
+    int i;
+    if (InterlockedCompareExchange(&g_ke_guest_waiters, 0, 0) <= 0)
+        return 0;
+    for (i = 0; i < KE_GUEST_WAIT_SLOTS; i++)
+        if ((uint32_t)InterlockedCompareExchange(&g_ke_guest_wait_slot[i], 0, 0) == guest_va)
+            return 1;
+    return 0;
+}
+
 /* ── KeSetEvent (ordinal 145) ────────────────────────────── */
 static void bridge_KeSetEvent(void)
 {
@@ -2079,9 +2133,11 @@ static void bridge_KeWaitForSingleObject(void)
         int type;
         HANDLE ge = ke_guest_event_prepare(object, &type);
         if (ge) {
+            int wait_slot = ke_guest_wait_enter(object);
             g_eax = (uint32_t)xbox_KeWaitForSingleObject(
                 ge, wait_reason, wait_mode,
                 (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+            ke_guest_wait_leave(wait_slot);
             if (g_eax == 0 && type == 1)               /* synchronization: consumed */
                 BRIDGE_MEM32(object + 4) = 0;
             return;

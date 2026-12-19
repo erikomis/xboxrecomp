@@ -127,4 +127,9 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
  * the semaphore context DMA object through RAMIN. */
 void nv2a_pb_set_semaphore_target(uint32_t guest_va);
 
+/* The same, through the device: the semaphore's address is the word at
+ * *(*device_ptr_va + off), resolved at the first release after the title has
+ * created its device (XDK D3D: off 0x30). */
+void nv2a_pb_set_semaphore_device(uint32_t device_ptr_va, uint32_t off);
+
 #endif /* NV2A_BACKEND_H */

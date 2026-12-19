@@ -523,6 +523,10 @@ BOOL DeleteFileA(LPCSTR path)
 HANDLE GetCurrentThread(void)   { return t_self_obj ? obj_handle(t_self_obj) : PSEUDO_CURRENT_THREAD; }
 HANDLE GetCurrentProcess(void)  { return PSEUDO_CURRENT_PROCESS; }
 
+/* Told about every file handle's fd just before it is closed (the disc
+ * image layer keys its slices by fd). */
+void (*w32_fd_close_hook)(int fd) = NULL;
+
 static w32_object *obj_alloc(w32_kind kind)
 {
     w32_object *o = (w32_object *)calloc(1, sizeof(w32_object));
@@ -542,6 +546,7 @@ static void obj_release(w32_object *o)
     if (InterlockedDecrement(&o->refcount) > 0)
         return;
     if (o->kind == K_FILE) {
+        if (o->fd >= 0 && w32_fd_close_hook) w32_fd_close_hook(o->fd);
         if (o->fd >= 0) close(o->fd);
         free(o->file_path);
     } else if (o->kind == K_FILEMAP) {

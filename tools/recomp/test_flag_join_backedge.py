@@ -93,3 +93,23 @@ if __name__ == "__main__":
     test_loop_head_inherits_flags_from_both_predecessors()
     test_disagreeing_predecessors_keep_the_fallback()
     print("ok")
+
+
+def test_zf_only_merge_does_not_answer_jns():
+    # The Punisher's rdtsc-to-milliseconds reduction (0x00187E29): two `add`s
+    # to edx reach the jns, which merges to a ZF-only state that cannot answer
+    # SF. The jns must come from each edge's own result, not the fallback.
+    #   +0  add edx, 0
+    #   +3 L: jns +4          ; -> +9
+    #   +5  add edx, ebx
+    #   +7  jmp L
+    #   +9 M: sub edx, ebx
+    #   +B  jns M
+    #   +D  add edx, ebx
+    #   +F  div ebx
+    #  +11  ret
+    image = bytes.fromhex("83c200" "7904" "03d3" "ebfa" "2bd3" "79fc"
+                          "03d3" "f7f3" "c3")
+    code = _translate(image)
+    assert "if (_flags /*" not in code, code
+    assert "if (_jf_00010003 /* jns" in code, code

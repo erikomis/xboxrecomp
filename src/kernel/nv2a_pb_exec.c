@@ -209,6 +209,10 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
  * flip (nv2a_flip_hold.h). The swap's interval comes from the NO_OPERATION
  * D3D pushes before it, software method 1. */
 #define NV097_NO_OPERATION                0x0100
+/* A host's stand-in for D3D's GPU interrupt handler: called for a software
+ * method (NO_OPERATION with a value) when no PGRAPH trap is delivered. */
+__attribute__((weak)) void nv2a_pb_software_method(uint32_t subch, uint32_t method,
+                                                   uint32_t param);
 #define NV097_SET_FLIP_READ               0x0120
 #define NV097_SET_FLIP_WRITE              0x0124
 #define NV097_SET_FLIP_MODULO             0x0128
@@ -382,6 +386,30 @@ static float reg_f(uint32_t method)
 /* Where BACK_END_WRITE_SEMAPHORE_RELEASE lands; see nv2a_backend.h. */
 static uint32_t s_sem_va;
 void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
+
+/* The same, named through the D3D device: the word at *(*device_ptr_va + off)
+ * is the semaphore's address, which only exists once the title has created
+ * its device -- so it is looked up at each release until it does. */
+static uint32_t s_sem_dev_ptr, s_sem_dev_off;
+void nv2a_pb_set_semaphore_device(uint32_t device_ptr_va, uint32_t off)
+{
+    s_sem_dev_ptr = device_ptr_va;
+    s_sem_dev_off = off;
+}
+static void sem_resolve(void)
+{
+    uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+    uint32_t dev, va;
+    if (s_sem_va || !s_sem_dev_ptr) return;
+    dev = *(volatile uint32_t *)(mem + s_sem_dev_ptr);
+    if (dev < 0x10000u) return;
+    va = *(volatile uint32_t *)(mem + dev + s_sem_dev_off);
+    if (va >= 0x80000000u && va - 0x80000000u <= 0x04000000u - 4u && !(va & 3u)) {
+        s_sem_va = va;
+        fprintf(stderr, "  [GPU] semaphore at 0x%08X (device 0x%08X + 0x%X): fences follow"
+                        " the pushbuffer\n", va, dev, s_sem_dev_off);
+    }
+}
 
 /* Unhandled methods, ranked. The interesting output is not that something was
  * skipped but which things dominate, because that is the order to implement
@@ -777,6 +805,25 @@ static void surface_apply_clip(void)
 
 /* ---- Render back end (nv2a_backend.h) ------------------------------- */
 
+/* A GPU front-end linked in by the game project (e.g. an NV2A -> Metal /
+ * Vulkan renderer): it is handed every 3D-class method as the title wrote it
+ * and owns the surfaces, so the CPU rasteriser and the framebuffer window
+ * stand down. Weak, so the toolkit links without one. */
+extern int  nv2a_gl_enabled(void) __attribute__((weak));
+extern void nv2a_gl_method(uint32_t method, uint32_t param) __attribute__((weak));
+extern void nv2a_gl_indices(uint32_t method, const uint32_t *p, uint32_t n) __attribute__((weak));
+static int pb_gpu_frontend(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = (nv2a_gl_enabled && nv2a_gl_method && nv2a_gl_enabled()) ? 1 : 0;
+    return on;
+}
+
+/* dma_resolve for a GPU front-end in the game project. */
+uint32_t nv2a_dma_resolve(uint32_t offset);
+uint32_t nv2a_dma_resolve(uint32_t offset) { return dma_resolve(offset); }
+
 static const Nv2aBackend *s_backend;
 static void (*s_backend_present_sync)(void);
 
@@ -898,6 +945,7 @@ static void surface_swizzle_update(void)
 
 static void clear_surface(uint32_t param)
 {
+    if (pb_gpu_frontend()) return;     /* the GPU front-end draws */
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
     uint32_t bpp = surface_bpp();
     uint32_t y, x;
@@ -3611,6 +3659,7 @@ static void xf_set_viewport(void)
 
 static void raster_batch_program(void)
 {
+    if (pb_gpu_frontend()) return;     /* the GPU front-end draws */
     uint32_t i, n = s_gpu.idx_count;
 
     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
@@ -3757,6 +3806,7 @@ static void raster_batch_program(void)
 
 static void raster_batch(void)
 {
+    if (pb_gpu_frontend()) return;     /* the GPU front-end draws */
     uint32_t i;
     uint32_t before = s_gpu.tris_drawn;
     int textured = 0;
@@ -4477,6 +4527,8 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
         return 0;
     s_reg[(method & 0x1FFCu) / 4] = param;
     nv2a_vsh_constant_word(param);
+    if (pb_gpu_frontend())          /* the GPU front-end keeps its own file */
+        nv2a_gl_method(method & 0x1FFCu, param);
     return 1;
 }
 
@@ -4492,6 +4544,14 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
                 && method != NV097_INLINE_ARRAY))
         return 0;
     s_reg[method / 4] = p[n - 1];
+    if (pb_gpu_frontend()) {
+        /* The GPU front-end builds its own batch from these words. */
+        if (method == NV097_INLINE_ARRAY)
+            for (i = 0; i < n; i++) nv2a_gl_method(method, p[i]);
+        else
+            nv2a_gl_indices(method, p, n);
+        return 1;
+    }
     if (!s_gpu.prim)
         return 1;
     switch (method) {
@@ -4518,6 +4578,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
      * held 0xFF000000 at times, which put the write outside guest memory). */
+    if (subch == 0 && method == 0x1D70 && !s_sem_va)
+        sem_resolve();
     if (subch == 0 && method == 0x1D70 && s_sem_va) {
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
         *(volatile uint32_t *)(mem + s_sem_va) = param;
@@ -4574,6 +4636,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             fprintf(stderr, "[FTRACE]   m %u:%04X = %08X%c", subch, method,
                     param, 10);
     }
+    if (subch == 0 && pb_gpu_frontend())
+        nv2a_gl_method(method, param);
     if (subch == 0 && method >= NV_TEX_FIRST && method <= NV_TEX_LAST) {
         tex_stage_method(method, param);
         return;
@@ -4602,7 +4666,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * enter it. So for a mirrored fence the latch carries the mirror's fence
      * bits and the marker's address, which is what a GPU that had consumed
      * everything would report. */
-    if (method == 0x0310 && subch == 5 && nv2a_pb_dma_walk()) {
+    /* Under the segment scan too once the semaphore is named
+     * (nv2a_pb_set_semaphore_device): both words then come from the walk
+     * itself, and D3D's BlockOnTime spins on the latch agreeing with the
+     * semaphore -- left at 0, it agreed only when the semaphore reached a
+     * multiple of 32, and The Punisher froze starting a mission. */
+    if (method == 0x0310 && subch == 5 && (nv2a_pb_dma_walk() || s_sem_va)) {
         volatile uint32_t *r = xbox_Nv2aRegPtr(0x400B10);
 
         if (!r)
@@ -4799,6 +4868,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * XDK 3925 needs it: its flips are queued by that handler. */
         if (param && xbox_Nv2aPgraphRaise((subch << 16) | method, param))
             xbox_Nv2aPgraphWaitAck(100);
+        else if (param && nv2a_pb_software_method)
+            nv2a_pb_software_method(subch, method, param);
         if (!nv2a_pb_exec_flip_pacing()) {
             if (!imm_vertex_method(method, param))
                 note_unhandled(method, param);   /* as before the hold */
@@ -4868,7 +4939,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             xbox_FramebufferWindowFrameStats(s_gpu.draws - draws_at_flip);
             draws_at_flip = s_gpu.draws;
         }
-        if (s_gpu.pitch) {
+        if (s_gpu.pitch && !pb_gpu_frontend()) {
             extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
             uint32_t done = s_gpu.drawn_offset ? s_gpu.drawn_offset
                                                : s_gpu.color_offset;

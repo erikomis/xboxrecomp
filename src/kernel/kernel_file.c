@@ -1097,6 +1097,16 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
 
 /* ======================================================================== */
 #else /* !_WIN32 */
+
+/* Disc files from a mounted image (xiso_vfs.h): every host file call below
+ * goes through a wrapper that serves image paths and falls through for the
+ * rest. Function-like, so `struct stat` is untouched. */
+#include "xiso_vfs.h"
+#define open(...)  xiso_open(__VA_ARGS__)
+#define read(...)  xiso_read(__VA_ARGS__)
+#define lseek(...) xiso_lseek(__VA_ARGS__)
+#define fstat(...) xiso_fstat(__VA_ARGS__)
+#define stat(...)  xiso_stat(__VA_ARGS__)
 /* ====================  POSIX backend  =================================== */
 /* ======================================================================== */
 

@@ -858,6 +858,11 @@ NTSTATUS __stdcall xbox_NtCreateMutant(PHANDLE MutantHandle, PXBOX_OBJECT_ATTRIB
 NTSTATUS __stdcall xbox_NtReleaseMutant(HANDLE MutantHandle, PLONG PreviousCount);
 
 LONG     __stdcall xbox_KeSetEvent(PVOID Event, LONG Increment, BOOLEAN Wait);
+/* Signal an event the title built in its own memory (RECOMP_TITLE_KEVENTS=1),
+ * as a hardware interrupt handler would; 0 if guest_va is not one. */
+int      xbox_KeSetGuestEvent(uint32_t guest_va);
+/* Whether a guest thread is asleep in KeWaitForSingleObject on that event. */
+int      xbox_KeGuestEventWaited(uint32_t guest_va);
 NTSTATUS __stdcall xbox_KeWaitForSingleObject(PVOID Object, ULONG WaitReason, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout);
 NTSTATUS __stdcall xbox_KeWaitForMultipleObjects(ULONG Count, PVOID Objects[], ULONG WaitType, ULONG WaitReason, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout, PVOID WaitBlockArray);
 

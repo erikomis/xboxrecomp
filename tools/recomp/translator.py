@@ -126,6 +126,29 @@ def _incoming_flag_state(sources, known, is_entry, caller_flags=False):
     return _merge_flag_states([known[p] for p in sources])
 
 
+_ZF_ONLY_READERS = frozenset({
+    "je", "jne", "jz", "jnz", "sete", "setne", "setz", "setnz",
+    "cmove", "cmovne", "cmovz", "cmovnz",
+})
+
+
+def _first_flag_reader_is_zf_only(bb):
+    """Whether the first flag reader in bb asks only for ZF.
+
+    True too when bb reads no flags before setting them (nothing to answer).
+    """
+    from .lifter import _EFLAGS_PRESERVE
+    for insn in bb.instructions:
+        m = insn.mnemonic
+        if insn.is_cond_jump or m.startswith("set") or m.startswith("cmov"):
+            return m in _ZF_ONLY_READERS
+        if (m in _EFLAGS_PRESERVE and not insn.is_branch and not insn.is_call
+                and not insn.is_ret):
+            continue
+        return True
+    return True
+
+
 _REG_TOKEN = None
 
 
@@ -3435,6 +3458,16 @@ class FunctionTranslator:
             # order.
             incoming = _incoming_flag_state(preds[bb.start], settled_state,
                                             bb.start == start, caller_flags)
+            # A zero-flag-only merge (_merge_zero_flag) answers je/jne and
+            # nothing else. When the join's first flag reader asks for another
+            # flag -- the jns of `add edx, 0` / `add edx, ebx` meeting at a
+            # loop head -- that state lifts the reader to the never-assigned
+            # _flags fallback, and the loop never exits (The Punisher's
+            # rdtsc-to-ms reduction hung its boot there). Drop the merge so the
+            # edge plan below evaluates the real condition on each edge.
+            if (incoming and incoming[0] == "__zf_from_dest"
+                    and not _first_flag_reader_is_zf_only(bb)):
+                incoming = None
 
             stmts, out_state[bb.start] = lift_basic_block(
                 self.lifter, bb, flag_state=incoming)

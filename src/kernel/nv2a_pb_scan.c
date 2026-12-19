@@ -250,6 +250,7 @@ static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
     return 1;
 }
 static uint32_t s_get = 0xFFFFFFFFu, s_ret;
+
 static int      s_in_call;
 
 /* A method whose parameters the walk has not all reached: the header said
@@ -376,6 +377,13 @@ void nv2a_pb_scan(uint32_t put_phys)
             xbox_Nv2aAckBusyBits();
 
         if (s_get >= PB_RAM_BYTES) {
+            /* Said, like the other snaps to PUT: each drops what the title
+             * submitted up to PUT, and a dropped semaphore release is a title
+             * waiting on its fence for good. */
+            static unsigned said;
+            if (said++ < 16)
+                fprintf(stderr, "  [PB] walk left RAM at 0x%08X (PUT 0x%08X); skipping to PUT\n",
+                        s_get, put);
             s_get = put, s_pend_left = 0;
             break;
         }
@@ -385,6 +393,10 @@ void nv2a_pb_scan(uint32_t put_phys)
         s_hist_n++;
 
         if (++words > 0x400000u || unknown > 64) {
+            static unsigned said;
+            if (said++ < 16)
+                fprintf(stderr, "  [PB] walk %s at 0x%08X (word 0x%08X, PUT 0x%08X); skipping to PUT\n",
+                        unknown > 64 ? "lost sync" : "runaway", at, w, put);
             s_get = put, s_pend_left = 0;                      /* lost sync, or runaway */
             break;
         }
@@ -413,6 +425,10 @@ void nv2a_pb_scan(uint32_t put_phys)
                 /* One level only: the hardware raises a CALL error and stops
                  * the pusher. Taking it would overwrite the return address
                  * and send the first RETURN to the wrong place. */
+                static unsigned said;
+                if (said++ < 16)
+                    fprintf(stderr, "  [PB] nested CALL 0x%08X at 0x%08X (PUT 0x%08X); "
+                                    "skipping to PUT\n", w, at, put);
                 s_in_call = 0;
                 s_get = put, s_pend_left = 0;
                 break;
