@@ -48,6 +48,24 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
     pState->dwPacketNumber = kb.dwPacketNumber;
 }
 
+/* On-screen controls (a phone's touch overlay, say) drawn by the host: a
+ * weak hook that adds its buttons and sticks to port 0, after the pad and
+ * the keyboard, by the same rule -- buttons OR, analog keeps the larger,
+ * a stick the overlay is deflecting further wins. Returns non-zero while
+ * the overlay is shown, so port 0 counts as connected with no pad at all. */
+/* The default: no overlay. A weak definition rather than a weak reference,
+ * which Apple's linker refuses when nothing defines it. */
+__attribute__((weak)) int xbox_InputOverlayMerge(XBOX_INPUT_STATE *pState)
+{
+    (void)pState;
+    return 0;
+}
+
+static __attribute__((unused)) int overlay_merge(XBOX_INPUT_STATE *pState)
+{
+    return xbox_InputOverlayMerge(pState);
+}
+
 /* ======================================================================== */
 #if defined(_WIN32)
 /* ====================  XInput backend  ================================== */
@@ -300,8 +318,16 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     SDL_GameController *c = controller_for_port_locked(dwPort);
     if (!c) {
         SDL_UnlockJoysticks();
-        if (dwPort == 0 && xbox_InputKeyboardPoll(pState))
-            return ERROR_SUCCESS;
+        if (dwPort == 0) {
+            static DWORD packet;
+            int kb = xbox_InputKeyboardPoll(pState);
+            if (!kb) {
+                memset(pState, 0, sizeof *pState);
+                pState->dwPacketNumber = ++packet;
+            }
+            if (overlay_merge(pState) | kb)
+                return ERROR_SUCCESS;
+        }
         return ERROR_DEVICE_NOT_CONNECTED;
     }
 
@@ -348,8 +374,10 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
     SDL_UnlockJoysticks();
 
-    if (dwPort == 0)
+    if (dwPort == 0) {
         keyboard_merge(pState);
+        overlay_merge(pState);
+    }
     return ERROR_SUCCESS;
 }
 
