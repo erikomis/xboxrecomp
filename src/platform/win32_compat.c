@@ -1050,7 +1050,7 @@ static void *thread_trampoline(void *arg)
     t_self_obj = o;
     t_tid      = o->tid;
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     /* The process mask, not the creator's: see process_mask_capture. */
     if (s_process_mask) {
         cpu_set_t set;
@@ -1176,7 +1176,12 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
 {
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_THREAD) return FALSE;
+#if defined(__ANDROID__)
+    /* bionic has no pthread_cancel: the thread is only marked finished,
+     * which is what every waiter on its handle looks at. */
+#else
     pthread_cancel(o->thread);
+#endif
     pthread_mutex_lock(&o->lock);
     o->exit_code = exitCode;
     o->exited    = 1;
@@ -1207,7 +1212,7 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
     if (!mask)
         return 0;
     process_mask_capture();   /* before this thread's mask shrinks */
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     {
         DWORD_PTR prev = 0;
         cpu_set_t set;
@@ -1226,7 +1231,7 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
     }
 #else
     /* No thread affinity on this host: macOS has only affinity tags, a
-     * hint, so the guest threads' one-core pin (RECOMP_GUEST_CPUS) does
+     * hint, and Android's bionic has no pthread_*affinity_np, so the guest threads' one-core pin (RECOMP_GUEST_CPUS) does
      * nothing here and returns 0 as a failed call would. */
     return 0;
 #endif
@@ -1733,6 +1738,10 @@ VOID SecureZeroMemory(PVOID ptr, SIZE_T cnt)
 {
 #if defined(__APPLE__)
     memset_s(ptr, cnt, 0, cnt);
+#elif defined(__ANDROID__)
+    /* No explicit_bzero in bionic: a volatile store the compiler keeps. */
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (cnt--) *p++ = 0;
 #else
     explicit_bzero(ptr, cnt);
 #endif

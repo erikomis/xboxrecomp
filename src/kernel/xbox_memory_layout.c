@@ -274,6 +274,24 @@ static uint64_t ext_vma_span(uint64_t mirror_top)
     return GUEST_VMEM_TOP - mirror_top;
 }
 
+/* POSIX: hold the whole 4 GB guest window even without RECOMP_EXT_VMA.
+ * Android maps top-down like Linux and its address space is crowded (the
+ * ART heap, the GPU driver, a 39-bit VA on many devices), so the contiguous
+ * window, the NV2A aperture and the rest all landed on taken ranges and
+ * failed with error 8. On by default there; RECOMP_SPAN_WHOLE=1 asks for it
+ * elsewhere and =0 turns it off. */
+static int span_whole_window_wanted(void)
+{
+    const char *v = getenv("RECOMP_SPAN_WHOLE");
+    if (v && *v)
+        return atoi(v) != 0;
+#if defined(__ANDROID__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 /* Map a view of `mapping` at a fixed host address. On Windows, inside the
  * reserved window, the view replaces the placeholder there. Elsewhere this is
  * the MapViewOfFileEx call it always was. */
@@ -2907,7 +2925,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * instead. Each fixed window is carved out of the span as it is
          * mapped, and guest_vmem's range is handed over just before
          * guest_vmem_init. Off by default; the stock span is unchanged. */
-        if (ext_vma_span(g_span_size)) {
+        if (ext_vma_span(g_span_size) || span_whole_window_wanted()) {
             g_span_size = (size_t)1 << 32;
             g_span_whole_window = 1;
         }

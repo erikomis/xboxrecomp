@@ -50,9 +50,15 @@ if(WIN32)
     # include path that "platform/xbox_winnt.h" resolves against.
     target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
 else()
-    # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.
-    find_package(OpenSSL REQUIRED)
-    target_link_libraries(xbox_kernel PUBLIC platform OpenSSL::Crypto)
+    # POSIX: platform layer (host primitives). The crypto (SHA-1, RC4, HMAC)
+    # is portable C and needs no library; OpenSSL is still linked where it is
+    # at hand, and skipped on Android, whose NDK has none.
+    if(ANDROID)
+        target_link_libraries(xbox_kernel PUBLIC platform)
+    else()
+        find_package(OpenSSL REQUIRED)
+        target_link_libraries(xbox_kernel PUBLIC platform OpenSSL::Crypto)
+    endif()
 endif()
 
 if(MSVC)
