@@ -211,6 +211,10 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
 #define NV097_NO_OPERATION                0x0100
 /* A host's stand-in for D3D's GPU interrupt handler: called for a software
  * method (NO_OPERATION with a value) when no PGRAPH trap is delivered. */
+/* Optional, defined by a project: called right after the executor has written
+ * a semaphore release (the fence a title's D3D waits on), so a title thread
+ * asleep on the host for that fence can be woken instead of spinning. */
+__attribute__((weak)) void nv2a_pb_fence_written(void);
 __attribute__((weak)) void nv2a_pb_software_method(uint32_t subch, uint32_t method,
                                                    uint32_t param);
 #define NV097_SET_FLIP_READ               0x0120
@@ -3964,7 +3968,10 @@ static void draw_primitive(void)
     if (!s_gpu.prim || !s_gpu.idx_count)
         return;
     s_gpu.draws++;
-    if ((s_gpu.draws % 200) == 0)
+    /* A progress line every 200 draws is 1,200 lines a second in gameplay
+     * (6,000 draws a frame): on Android each one is a pipe write and a
+     * logcat line on the log thread. Verbose only. */
+    if (exec_verbose() && (s_gpu.draws % 200) == 0)
         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
     s_gpu.verts += s_gpu.idx_count;
 
@@ -4515,7 +4522,7 @@ static int s_exec_inited;
  * setup, the register file, and nv2a_vsh_constant_word. This does the last
  * two, and leaves the word to the dispatcher (returns 0) until the setup has
  * run. RECOMP_PB_CONST_FAST=0 sends every word through the dispatcher. */
-int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+static int const_fast_on(void)
 {
     static int on = -1;
 
@@ -4523,13 +4530,53 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
         const char *e = getenv("RECOMP_PB_CONST_FAST");
         on = !(e && e[0] == '0');
     }
-    if (!on || !s_exec_inited)
+    return on;
+}
+
+int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+{
+    if (!const_fast_on() || !s_exec_inited)
         return 0;
     s_reg[(method & 0x1FFCu) / 4] = param;
     nv2a_vsh_constant_word(param);
     if (pb_gpu_frontend())          /* the GPU front-end keeps its own file */
         nv2a_gl_method(method & 0x1FFCu, param);
     return 1;
+}
+
+/* The GPU front end may take a whole run of constant words at once
+ * (nv2a_gl.c); without it they go to nv2a_gl_method one by one. */
+extern void nv2a_gl_constants(uint32_t method, const uint32_t *p, uint32_t n,
+                              int noninc) __attribute__((weak));
+
+/* SET_TRANSFORM_CONSTANT, a run of it: what nv2a_pb_exec_constant_word does
+ * per word, for the whole run, incrementing (0x0B80, 0x0B84, ...) or not --
+ * both store through the constant load pointer, which advances per word
+ * either way. A call per word through the dispatch was the largest single
+ * cost of the walk in skinned scenes (Burnout3-Recompiled-Mobile measured a
+ * third of its executor; MIT). 0: not taken, the words go one by one. */
+int nv2a_pb_exec_constants(uint32_t method, const uint32_t *p, uint32_t n,
+                           int noninc)
+{
+    uint32_t i;
+
+    if (method < 0x0B80u || method >= 0x0C00u || !n
+            || !const_fast_on() || !s_exec_inited)
+        return 0;
+    if (!noninc && method + 4u * (n - 1) >= 0x0C00u)
+        n = (0x0C00u - method) / 4u;            /* stop at the range's end */
+    for (i = 0; i < n; i++) {
+        s_reg[(noninc ? method : method + 4u * i) / 4] = p[i];
+        nv2a_vsh_constant_word(p[i]);
+    }
+    if (pb_gpu_frontend()) {
+        if (nv2a_gl_constants)
+            nv2a_gl_constants(method, p, n, noninc);
+        else
+            for (i = 0; i < n; i++)
+                nv2a_gl_method(noninc ? method : method + 4u * i, p[i]);
+    }
+    return (int)n;
 }
 
 /* A run of one method's words, without the general dispatch: the indices and
@@ -4583,6 +4630,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     if (subch == 0 && method == 0x1D70 && s_sem_va) {
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
         *(volatile uint32_t *)(mem + s_sem_va) = param;
+        if (nv2a_pb_fence_written)
+            nv2a_pb_fence_written();
         return;
     }
     if (!s_exec_inited) {

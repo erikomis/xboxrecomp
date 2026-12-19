@@ -45,6 +45,8 @@ static uint32_t s_tot_calls;
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
+extern int nv2a_pb_exec_constants(uint32_t method, const uint32_t *p, uint32_t n,
+                                  int noninc);
 extern void nv2a_pb_exec_report(void);
 
 /* One word to the executor. SET_TRANSFORM_CONSTANT words, the bulk of a
@@ -85,7 +87,15 @@ static uint16_t s_seen_slot[8][0x2000 / 4];
 
 static void note(uint32_t subch, uint32_t method, uint32_t words)
 {
-    uint16_t *slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
+    uint16_t *slot;
+
+    /* The inventory is only ever printed under RECOMP_PB_SCAN
+     * (nv2a_pb_scan_report). Executing alone, counting every word for it was
+     * a table store per pushbuffer word on the render thread: 6,000 draws a
+     * frame in The Punisher's levels. */
+    if (s_scan_enabled <= 0)
+        return;
+    slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
 
     if (*slot) {
         s_seen[*slot - 1].count += words;
@@ -296,6 +306,16 @@ static uint32_t exec_run(uint32_t subch, uint32_t method, int noninc, const uint
 {
     uint32_t n = left < PB_RUN_WORDS ? left : PB_RUN_WORDS;
 
+    /* Transform constants go as a run, incrementing or not
+     * (nv2a_pb_exec_constants); it may take fewer than n. */
+    if (s_exec_enabled && !subch && n >= 2 && method >= 0x0B80u && method < 0x0C00u) {
+        int k = nv2a_pb_exec_constants(method, p, n, noninc);
+        if (k > 0) {
+            note(subch, method, (uint32_t)k);
+            return (uint32_t)k;
+        }
+        return 0;
+    }
     if (!s_exec_enabled || !noninc || subch || n < 2 || !nv2a_pb_exec_run(method, p, n))
         return 0;
     note(subch, method, n);
