@@ -4685,8 +4685,16 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             fprintf(stderr, "[FTRACE]   m %u:%04X = %08X%c", subch, method,
                     param, 10);
     }
-    if (subch == 0 && pb_gpu_frontend())
+    if (subch == 0 && pb_gpu_frontend()) {
         nv2a_gl_method(method, param);
+        /* A draw's own geometry -- array addresses and formats, begin/end,
+         * indices, ranges, inline vertices -- only feeds the executor's
+         * rasteriser, which does not run while the front end draws (it kept
+         * statistics, and read the first vertex of every draw for them). */
+        if ((method >= 0x1720u && method < 0x17A0u) || method == 0x17FCu
+                || (method >= 0x1800u && method < 0x181Cu))
+            return;
+    }
     if (subch == 0 && method >= NV_TEX_FIRST && method <= NV_TEX_LAST) {
         tex_stage_method(method, param);
         return;
@@ -4841,7 +4849,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                     param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
                     s_gpu.clear_color, 10);
         clear_surface(param);
-        if (param & 0x01)                         /* Z */
+        /* The software depth buffer is the rasteriser's: with a GPU front
+         * end nothing reads it, and clearing it wrote 5 MB (1280x1024
+         * floats) for every depth clear, several a frame. */
+        if ((param & 0x01) && !pb_gpu_frontend())  /* Z */
             zbuf_clear();
         break;
 
@@ -5169,6 +5180,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             if (a->size == 7)                   /* SIZE_3W */
                 a->size = 3;
             a->stride = (param >> 8)  & 0xFF;
+        } else if (pb_gpu_frontend()) {
+            /* The front end has had it; immediate vertices and the count of
+             * methods the executor does not model are its rasteriser's. */
         } else if (!imm_vertex_method(method, param)) {
             note_unhandled(method, param);
         }
