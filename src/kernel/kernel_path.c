@@ -22,6 +22,19 @@
  * example to print who opened a file). NULL by default. */
 void (*g_xbox_path_hook)(const char *xbox_path) = NULL;
 
+/* [PATH] is printed once per translated path; a title streaming its data
+ * files writes thousands of these lines a second. RECOMP_FILE_TRACE=0
+ * silences the per-file trace; unset keeps the historical output. */
+static int path_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_FILE_TRACE");
+        on = !(v && *v && strtol(v, NULL, 0) == 0);
+    }
+    return on;
+}
+
 /*
  * Helper: check if an ANSI string starts with a prefix (case-insensitive).
  * Returns the number of chars consumed from the prefix, or 0 if no match.
@@ -599,8 +612,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
     }
 
     if (xbox_partition_device_path(xbox_path, host_path_buf, buf_size)) {
-        fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
-        fflush(stderr);
+        if (path_trace_on()) {
+            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+            fflush(stderr);
+        }
         return TRUE;
     }
 
@@ -622,8 +637,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
 translate:
     if (g_xbox_path_hook)
         g_xbox_path_hook(xbox_path);
-    fprintf(stderr, "  [PATH] %s\n", xbox_path);
-    fflush(stderr);
+    if (path_trace_on()) {
+        fprintf(stderr, "  [PATH] %s\n", xbox_path);
+        fflush(stderr);
+    }
     {
         WCHAR remainder_wide[MAX_PATH];
         MultiByteToWideChar(CP_ACP, 0, remainder, -1, remainder_wide, MAX_PATH);
@@ -912,8 +929,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
         if (digit) {
             snprintf(host_path_buf, buf_size, "%s/Partition%c.img",
                      s_save_dir, digit);
-            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
-            fflush(stderr);
+            if (path_trace_on()) {
+                fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+                fflush(stderr);
+            }
             return TRUE;
         }
     }
