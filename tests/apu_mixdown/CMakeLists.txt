@@ -21,3 +21,6 @@ set_tests_properties(apu_mixdown_all PROPERTIES
 add_test(NAME apu_mixdown_two_bins COMMAND apu_mixdown_test)
 set_tests_properties(apu_mixdown_two_bins PROPERTIES
                      ENVIRONMENT "RECOMP_APU_MIXDOWN_ALL=0;RECOMP_TEST_MIXDOWN_EXPECT=0")
+add_test(NAME apu_mixdown_speakers COMMAND apu_mixdown_test)
+set_tests_properties(apu_mixdown_speakers PROPERTIES
+                     ENVIRONMENT "RECOMP_TEST_MIXDOWN_EXPECT=1")

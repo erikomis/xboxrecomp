@@ -99,19 +99,59 @@ static void dsp_ack_init(void)
                 s_dsp_ack_count, s_dsp_ack[0]);
 }
 
-/* SUM EVERY MIXBIN THE GUEST ROUTED TO, NOT JUST THE FIRST TWO.
+/* HOW THE 32 MIXBINS BECOME STEREO.
  *
- * Default ON. RECOMP_APU_MIXDOWN_ALL=0 restores the previous two-bin read,
- * because this changes audible output for every title and an escape hatch
- * costs one branch. */
+ * RECOMP_APU_MIXDOWN_ALL picks the rule: unset or "speakers" (default) folds
+ * the bins the way the stock DSP image does for a stereo console; 1 is the
+ * earlier even-left/odd-right sum of every bin; 0 reads bins 0 and 1 only. */
+enum { MIX_FRONT = 0, MIX_ALL = 1, MIX_SPEAKERS = 2 };
 static int mcpx_apu_mixdown_all(void)
 {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("RECOMP_APU_MIXDOWN_ALL");
-        on = (e && *e) ? (atoi(e) != 0) : 1;
+        on = (!e || !*e || strcmp(e, "speakers") == 0) ? MIX_SPEAKERS
+           : (atoi(e) != 0) ? MIX_ALL : MIX_FRONT;
     }
     return on;
+}
+
+/* The stereo fold, per DirectSound bin (DSMIXBIN_*, XDK dsound.h; the VP's
+ * bin index is that number, no remap):
+ *   0/1 front L/R, 2 centre, 3 LFE, 4/5 back L/R, 6..9 crosstalk (the 3D
+ *   voices' ear signals: front L, front R, back L, back R), 10 I3DL2 reverb
+ *   send, 11..30 FX sends, 31 the VP's own multipass submix.
+ * Centre goes to both sides at -3 dB, backs to their own side at -3 dB, LFE
+ * nowhere (the console's stereo downmix has none). The sends are effect
+ * inputs whose wet output the real DSP adds back into 6..9; dry, they only
+ * double what 6..9 already carry, so they are not heard.
+ *
+ * The even/odd rule this replaces put the centre bin -- and the reverb send,
+ * and every unpaired send -- on the left alone: The Punisher's menu sounds
+ * came out of the left ear only (a player report on Windows, v0.3.1). */
+static const float s_fold[NUM_MIXBINS][2] = {
+    { 1.0f, 0.0f }, { 0.0f, 1.0f }, { 0.70710678f, 0.70710678f }, { 0.0f, 0.0f },
+    { 0.70710678f, 0.0f }, { 0.0f, 0.70710678f },
+    { 1.0f, 0.0f }, { 0.0f, 1.0f }, { 0.70710678f, 0.0f }, { 0.0f, 0.70710678f },
+};
+
+/* A title whose voices reach only the sends would go silent under the fold:
+ * say so once, with the bin, so it is noticed rather than heard as a bug. */
+static void mixdown_note_sends(float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+{
+    static uint32_t told;
+    for (int b = 10; b < NUM_MIXBINS && b < 32; ++b) {
+        if (told & (1u << b)) continue;
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; ++i) {
+            if (mixbins[b][i] != 0.0f) {
+                told |= 1u << b;
+                fprintf(stderr, "[APU] mixbin %d carries sound; it is an effect send, "
+                                "not heard in the stereo fold (RECOMP_APU_MIXDOWN_ALL=1 "
+                                "plays every bin)\n", b);
+                break;
+            }
+        }
+    }
 }
 
 /* GPRST (GP region + 0xFFFC): the GP runs only with both reset bits set, as
@@ -248,6 +288,9 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
 
     int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
 
+    if (mcpx_apu_mixdown_all() == MIX_SPEAKERS)
+        mixdown_note_sends(mixbins);
+
     if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             /* Bins 2..31 used to be computed and then dropped on the floor.
@@ -278,7 +321,14 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
              * counts. This is not what a real EP does; it is the cheapest
              * mixdown that stops discarding audio. */
             float left, right;
-            if (mcpx_apu_mixdown_all()) {
+            if (mcpx_apu_mixdown_all() == MIX_SPEAKERS) {
+                left = 0.0f;
+                right = 0.0f;
+                for (int b = 0; b < 10; ++b) {
+                    left  += s_fold[b][0] * mixbins[b][i];
+                    right += s_fold[b][1] * mixbins[b][i];
+                }
+            } else if (mcpx_apu_mixdown_all() == MIX_ALL) {
                 left = 0.0f;
                 right = 0.0f;
                 for (int b = 0; b < NUM_MIXBINS; ++b) {

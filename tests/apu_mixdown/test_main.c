@@ -56,6 +56,25 @@ int main(void)
             return 1;
         }
         puts("PASS: bins above 1 reach the output on both channels.");
+
+        /* The centre bin (DSMIXBIN_FRONT_CENTER, 2) alone: both ears, the
+         * same level. The even/odd rule put it on the left only. */
+        if (!getenv("RECOMP_APU_MIXDOWN_ALL")) {
+            memset(mixbins, 0, sizeof mixbins);
+            for (i = 0; i < NUM_SAMPLES_PER_FRAME; ++i)
+                mixbins[2][i] = 0.5f;
+            mcpx_apu_dsp_frame(d, mixbins);
+            for (i = 0; i < NUM_SAMPLES_PER_FRAME; ++i) {
+                int l = d->monitor.frame_buf[i][0], r = d->monitor.frame_buf[i][1];
+                if (!l || l != r) {
+                    fprintf(stderr, "FAIL: centre bin gave left=%d right=%d at %d\n",
+                            l, r, i);
+                    free(d);
+                    return 1;
+                }
+            }
+            puts("PASS: the centre bin reaches both channels equally.");
+        }
     } else {
         /* The negative control. Without it, a mixdown that ignored its own
          * switch would pass the arm above and silently reintroduce nothing. */
